@@ -1,0 +1,1 @@
+The file is a pure Java interface containing only abstract method declarations and a single default method, which cannot be directly instantiated or tested with traditional unit tests without a concrete implementation.

@@ -1,0 +1,1 @@
+The file 'index.d.ts' is a TypeScript definition file containing only interfaces, type aliases, class signatures, and ambient declarations without any executable runtime logic or implementation code that can be verified using unit tests.

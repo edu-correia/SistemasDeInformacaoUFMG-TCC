@@ -1,0 +1,33 @@
+clojure/clojurescript , 5706 commits,  contrib, 83 stars, 730 forks
+metabase/metabase , 18697 commits, 197 contrib, 189 stars, 25 forks
+LightTable/LightTable , 1265 commits,  contrib, 109 stars, 927 forks
+technomancy/leiningen , 4736 commits,  contrib, 66 stars, 15 forks
+riemann/riemann , 1717 commits, 122 contrib, 39 stars, 512 forks
+weavejester/compojure , 943 commits,  contrib, 37 stars, 245 forks
+tonsky/datascript , 493 commits,  contrib, 35 stars, 225 forks
+ring-clojure/ring , 1027 commits,  contrib, 3 stars, 441 forks
+status-im/status-react , 5224 commits, 190 contrib, 28 stars, 723 forks
+bhauman/lein-figwheel , 1833 commits,  contrib, 28 stars, 221 forks
+ztellman/aleph , 1398 commits, 65 contrib, 22 stars, 213 forks
+incanter/incanter , 1593 commits, 97 contrib, 21 stars, 286 forks
+plumatic/schema , 825 commits, 61 contrib, 2 stars, 244 forks
+onyx-platform/onyx , 6828 commits,  contrib, 19 stars, 209 forks
+stuartsierra/component , 98 commits,  contrib, 17 stars, 91 forks
+anmonteiro/lumo , 669 commits,  contrib, 17 stars, 87 forks
+clojure/core.async , 564 commits, 23 contrib, 17 stars, 181 forks
+cgrand/enlive , 321 commits,  contrib, 15 stars, 144 forks
+korma/Korma , 491 commits, 50 contrib, 14 stars, 232 forks
+dakrone/clj-http , 1198 commits,  contrib, 14 stars, 368 forks
+arcadia-unity/Arcadia , 1716 commits, 14 contrib, 14 stars, 95 forks
+oakes/Nightcode , 1914 commits,  contrib, 14 stars, 119 forks
+walmartlabs/lacinia , 991 commits,  contrib, 13 stars, 105 forks
+krisajenkins/yesql , 285 commits,  contrib, 13 stars, 112 forks
+clojure-liberator/liberator , 406 commits, 42 contrib, 12 stars, 144 forks
+originrose/cortex , 1045 commits,  contrib, 12 stars, 103 forks
+boot-clj/boot , 1331 commits,  contrib, 16 stars, 169 forks
+nathanmarz/cascalog , 1366 commits, 41 contrib, 14 stars, 181 forks
+cemerick/friend , 227 commits, 32 contrib, 12 stars, 122 forks
+circleci/frontend , 18857 commits, 91 contrib, 11 stars, 170 forks
+jonase/kibit , 436 commits, 53 contrib, 16 stars, 124 forks
+overtone/overtone , 3070 commits,  contrib, 48 stars, 413 forks
+pedestal/pedestal , 1581 commits, 70 contrib, 22 stars, 248 forks

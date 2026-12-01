@@ -1,0 +1,1 @@
+The file contains only hook specifications (empty function definitions acting as interfaces/declarations) for pytest plugins without executable logic.

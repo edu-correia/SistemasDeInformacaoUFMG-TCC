@@ -1,0 +1,1 @@
+Although this is a test utility file, it performs heavy side effects including executing shell commands via execaSync, interacting with the real file system to create/delete temporary directories, and spawning package managers (npm, yarn, pnpm) to install packages. It is an integration/setup script rather than a pure logic module suitable for isolated unit testing.

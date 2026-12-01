@@ -1,0 +1,1 @@
+The file only defines a constant version string and contains no executable logic or functions for unit tests to verify.

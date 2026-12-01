@@ -1,0 +1,1 @@
+This file is a test configuration and helper file (spec_helper.rb) rather than a unit test file or production logic module.

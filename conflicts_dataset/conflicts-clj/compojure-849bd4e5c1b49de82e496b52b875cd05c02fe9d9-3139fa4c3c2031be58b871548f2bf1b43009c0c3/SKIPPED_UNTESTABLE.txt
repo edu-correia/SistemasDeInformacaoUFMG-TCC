@@ -1,0 +1,1 @@
+The file contains top-level side effects, specifically binding and starting a live Jetty HTTP server on port 8080, which makes it an executable script rather than a pure logic module suitable for unit testing.

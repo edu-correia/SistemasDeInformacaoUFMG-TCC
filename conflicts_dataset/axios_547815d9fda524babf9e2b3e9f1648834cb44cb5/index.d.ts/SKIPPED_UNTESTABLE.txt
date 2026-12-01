@@ -1,0 +1,1 @@
+The file is a TypeScript definition file (index.d.ts) containing exclusively type declarations and interfaces with no executable logic or implementation code to unit test.

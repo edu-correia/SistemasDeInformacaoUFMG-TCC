@@ -1,0 +1,1 @@
+This file is a test configuration and helper file (spec_helper.rb) for RSpec rather than a unit test file containing executable test cases or a logic module.

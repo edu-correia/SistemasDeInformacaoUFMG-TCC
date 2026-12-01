@@ -1,0 +1,1 @@
+The file is a pure interface declaration containing only abstract method signatures without any implementation logic, making it unsuitable for direct unit testing.

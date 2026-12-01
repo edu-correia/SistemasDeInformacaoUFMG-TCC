@@ -1,0 +1,543 @@
+(ns metabase.models.setting
+  "Settings are a fast and simple way to create a setting that can be set from the admin page. They are saved to the
+   Database, but intelligently cached internally for super-fast lookups.
+
+   Define a new Setting with `defsetting` (optionally supplying a default value, type, or custom getters & setters):
+
+      (defsetting mandrill-api-key \"API key for Mandrill\")
+
+   The setting and docstr will then be auto-magically accessible from the admin page.
+
+   You can also set the value via the corresponding env var, which looks like `MB_MANDRILL_API_KEY`, where the name of
+   the setting is converted to uppercase and dashes to underscores.
+
+   The var created with `defsetting` can be used as a getter/setter, or you can use `get` and `set!`:
+
+       (require '[metabase.models.setting :as setting])
+
+       (setting/get :mandrill-api-key)           ; only returns values set explicitly from SuperAdmin
+       (mandrill-api-key)                        ; returns value set in SuperAdmin, OR value of corresponding env var,
+                                                 ; OR the default value, if any (in that order)
+
+       (setting/set! :mandrill-api-key \"NEW_KEY\")
+       (mandrill-api-key \"NEW_KEY\")
+
+       (setting/set! :mandrill-api-key nil)
+       (mandrill-api-key nil)
+
+   Get a map of all Settings:
+
+      (setting/all)"
+  (:refer-clojure :exclude [get])
+  (:require [cheshire.core :as json]
+            [clojure
+             [core :as core]
+             [string :as str]]
+            [clojure.core.memoize :as memoize]
+            [clojure.java.jdbc :as jdbc]
+            [clojure.tools.logging :as log]
+            [environ.core :as env]
+            [honeysql.core :as hsql]
+            [metabase
+             [events :as events]
+             [util :as u]]
+            [metabase.util.honeysql-extensions :as hx]
+            [puppetlabs.i18n.core :refer [trs tru]]
+            [schema.core :as s]
+            [toucan
+             [db :as db]
+             [models :as models]]))
+
+(models/defmodel Setting
+  "The model that underlies `defsetting`."
+  :setting)
+
+(u/strict-extend (class Setting)
+  models/IModel
+  (merge models/IModelDefaults
+         {:types (constantly {:value :clob})}))
+
+
+(def ^:private Type
+  (s/enum :string :boolean :json :integer :double))
+
+(def ^:private SettingDefinition
+  {:name        s/Keyword
+   :description s/Str            ; used for docstring and is user-facing in the admin panel
+   :default     s/Any
+   :type        Type             ; all values are stored in DB as Strings,
+   :getter      clojure.lang.IFn ; different getters/setters take care of parsing/unparsing
+   :setter      clojure.lang.IFn
+   :internal?   s/Bool})         ; should the API never return this setting? (default: false)
+
+
+(defonce ^:private registered-settings
+  (atom {}))
+
+(s/defn ^:private resolve-setting :- SettingDefinition
+  [setting-or-name]
+  (if (map? setting-or-name)
+    setting-or-name
+    (let [k (keyword setting-or-name)]
+      (or (@registered-settings k)
+          (throw (Exception.
+                  (str (tru "Setting {0} does not exist.\nFound: {1}" k (sort (keys @registered-settings))))))))))
+
+
+;;; +----------------------------------------------------------------------------------------------------------------+
+;;; |                                                     cache                                                      |
+;;; +----------------------------------------------------------------------------------------------------------------+
+
+;; Cache is a 1:1 mapping of what's in the DB
+;; Cached lookup time is ~60µs, compared to ~1800µs for DB lookup
+
+(def ^:private cache
+  "Settings cache. Map of Setting key (string) -> Setting value (string)."
+  (atom nil))
+
+;; CACHE SYNCHRONIZATION
+;;
+;; When running multiple Metabase instances (horizontal scaling), it is of course possible for one instance to update
+;; a Setting, and, since Settings are cached (to avoid tons of DB calls), for the other instances to then have an
+;; out-of-date cache. Thus we need a way for instances to know when their caches are out of date, so they can update
+;; them accordingly. Here is our solution:
+;;
+;; We will record the last time *any* Setting was updated in a special Setting called `settings-last-updated`.
+;;
+;; Since `settings-last-updated` itself is a Setting, it will get fetched as part of each instance's local cache; we
+;; can then periodically compare the locally cached value of `settings-last-updated` with the value in the DB. If our
+;; locally cached value is older than the one in the DB, we will flush our cache. When the cache is fetched again, it
+;; will have the up-to-date value.
+;;
+;; Because different machines can have out-of-sync clocks, we'll rely entirely on the application DB for caclulating
+;; and comparing values of `settings-last-updated`. Because the Setting table itself only stores text values, we'll
+;; need to cast it between TEXT and TIMESTAMP SQL types as needed.
+
+(def ^:private ^String settings-last-updated-key "settings-last-updated")
+
+(defn- update-settings-last-updated!
+  "Update the value of `settings-last-updated` in the DB; if the row does not exist, insert one."
+  []
+  (log/debug (trs "Updating value of settings-last-updated in DB..."))
+  ;; attempt to UPDATE the existing row. If no row exists, `update-where!` will return false...
+  (or (db/update-where! Setting {:key settings-last-updated-key} :value (hx/cast :text (hsql/raw "current_timestamp")))
+      ;; ...at which point we will try to INSERT a new row. Note that it is entirely possible two instances can both
+      ;; try to INSERT it at the same time; one instance would fail because it would violate the PK constraint on
+      ;; `key`, and throw a SQLException. As long as one instance updates the value, we are fine, so we can go ahead
+      ;; and ignore that Exception if one is thrown.
+      (try
+        (db/insert! Setting :key settings-last-updated-key, :value (hx/cast :text (hsql/raw "current_timestamp")))
+        (catch java.sql.SQLException e
+          ;; go ahead and log the Exception anyway on the off chance that it *wasn't* just a race condition issue
+          (log/error (tru "Error inserting new Setting:") (with-out-str (jdbc/print-sql-exception-chain e))))))
+  ;; Now that we updated the value in the DB, go ahead and update our cached value as well, because we know about the
+  ;; changes
+  (swap! cache assoc settings-last-updated-key (db/select-one-field :value Setting :key settings-last-updated-key)))
+
+(defn- cache-out-of-date?
+  "Check whether our Settings cache is out of date. We know the cache is out of date if either of the following
+  conditions is true:
+
+   *  The cache is empty (the `cache` atom is `nil`), which of course means it needs to be updated
+   *  There is a value of `settings-last-updated` in the cache, and it is older than the value of in the DB. (There
+      will be no value until the first time a normal Setting is updated; thus if it is not yet set, we do not yet need
+      to invalidate our cache.)"
+  []
+  (log/debug (trs "Checking whether settings cache is out of date (requires DB call)..."))
+  (boolean
+   (or
+    ;; is the cache empty?
+    (not @cache)
+    ;; if not, get the cached value of `settings-last-updated`, and if it exists...
+    (when-let [last-known-update (core/get @cache settings-last-updated-key)]
+      ;; compare it to the value in the DB. This is done be seeing whether a row exists
+      ;; WHERE CAST(value AS TIMESTAMP) > CAST(<local-value> AS TIMESTAMP)
+      (db/select-one Setting
+        {:where [:and
+                 [:= :key settings-last-updated-key]
+                 [:> (hx/cast :timestamp :value) (hx/cast :timestamp last-known-update)]]})))))
+
+(def ^:private cache-update-check-interval-ms
+  "How often we should check whether the Settings cache is out of date (which requires a DB call)?"
+  ;; once a minute
+  (* 60 1000))
+
+(def ^:private ^{:arglists '([])} should-restore-cache?
+  "TTL-memoized version of `cache-out-of-date?`. Call this function to see whether we need to repopulate the cache with
+  values from the DB."
+  (memoize/ttl cache-out-of-date? :ttl/threshold cache-update-check-interval-ms))
+
+(def ^:private restore-cache-if-needed-lock (Object.))
+
+(defn- restore-cache-if-needed!
+  "Check whether we need to repopulate the cache with fresh values from the DB (because the cache is either empty or
+  known to be out-of-date), and do so if needed. This is intended to be called every time a Setting value is
+  retrieved, so it should be efficient; thus the calculation (`should-restore-cache?`) is itself TTL-memoized."
+  []
+  ;; There's a potential race condition here where two threads both call this at the exact same moment, and both get
+  ;; `true` when they call `should-restore-cache`, and then both simultaneously try to update the cache (or, one
+  ;; updates the cache, but the other calls `should-restore-cache?` and gets `true` before the other calls
+  ;; `memo-swap!` (see below))
+  ;;
+  ;; This is not desirable, since either situation would result in duplicate work. Better to just add a quick lock
+  ;; here so only one of them does it, since at any rate waiting for the other thread to finish the task in progress is
+  ;; certainly quicker than starting the task ourselves from scratch
+  (locking restore-cache-if-needed-lock
+    (when (should-restore-cache?)
+      (log/debug (trs "Refreshing Settings cache..."))
+      (reset! cache (db/select-field->field :key :value Setting))
+      ;; Now the cache is up-to-date. That is all good, but if we call `should-restore-cache?` again in a second it
+      ;; will still return `true`, because its result is memoized, and we would be on the hook to (again) update the
+      ;; cache. So go ahead and clear the memozied results for `should-restore-cache?`. The next time around when
+      ;; someone calls this it will cache the latest value (which should be `false`)
+      ;;
+      ;; NOTE: I tried using `memo-swap!` instead to set the cached response to `false` here, avoiding the extra DB
+      ;; call the next fn call would make, but it didn't seem to work correctly (I think it was still discarding the
+      ;; new value because of the TTL). So we will just stick with `memo-clear!` for now. (One extra DB call whenever
+      ;; the cache gets invalidated shouldn't be a huge deal)
+      (memoize/memo-clear! should-restore-cache?))))
+
+
+;;; +----------------------------------------------------------------------------------------------------------------+
+;;; |                                                      get                                                       |
+;;; +----------------------------------------------------------------------------------------------------------------+
+
+(defn- setting-name ^String [setting-or-name]
+  (name (:name (resolve-setting setting-or-name))))
+
+(defn- env-var-name
+  "Get the env var corresponding to `setting-or-name`.
+   (This is used primarily for documentation purposes)."
+  ^String [setting-or-name]
+  (let [setting (resolve-setting setting-or-name)]
+    (str "MB_" (str/upper-case (str/replace (setting-name setting) "-" "_")))))
+
+(defn env-var-value
+  "Get the value of `setting-or-name` from the corresponding env var, if any.
+   The name of the Setting is converted to uppercase and dashes to underscores;
+   for example, a setting named `default-domain` can be set with the env var `MB_DEFAULT_DOMAIN`."
+  ^String [setting-or-name]
+  (let [setting (resolve-setting setting-or-name)
+        v       (env/env (keyword (str "mb-" (setting-name setting))))]
+    (when (seq v)
+      v)))
+
+(defn- db-value
+  "Get the value, if any, of `setting-or-name` from the DB (using / restoring the cache as needed)."
+  ^String [setting-or-name]
+  (restore-cache-if-needed!)
+  (clojure.core/get @cache (setting-name setting-or-name)))
+
+
+(defn get-string
+  "Get string value of `setting-or-name`. This is the default getter for `String` settings; valuBis fetched as follows:
+
+   1.  From the database (i.e., set via the admin panel), if a value is present;
+   2.  From corresponding env var, if any;
+   3.  The default value, if one was specified.
+
+   If the fetched value is an empty string it is considered to be unset and this function returns `nil`."
+  ^String [setting-or-name]
+  (let [setting (resolve-setting setting-or-name)
+        v       (or (db-value setting)
+                    (env-var-value setting)
+                    (str (:default setting)))]
+    (when (seq v)
+      v)))
+
+(defn- string->boolean [string-value]
+  (when (seq string-value)
+    (case (str/lower-case string-value)
+      "true"  true
+      "false" false
+      (throw (Exception.
+              (str (tru "Invalid value for string: must be either \"true\" or \"false\" (case-insensitive).")))))))
+
+(defn get-boolean
+  "Get boolean value of (presumably `:boolean`) `setting-or-name`. This is the default getter for `:boolean` settings.
+   Returns one of the following values:
+
+   *  `nil`   if string value of `setting-or-name` is unset (or empty)
+   *  `true`  if *lowercased* string value of `setting-or-name` is `true`
+   *  `false` if *lowercased* string value of `setting-or-name` is `false`."
+  ^Boolean [setting-or-name]
+  (string->boolean (get-string setting-or-name)))
+
+(defn get-integer
+  "Get integer value of (presumably `:integer`) `setting-or-name`. This is the default getter for `:integer` settings."
+  ^Integer [setting-or-name]
+  (when-let [s (get-string setting-or-name)]
+    (Integer/parseInt s)))
+
+(defn get-double
+  "Get double value of (presumably `:double`) `setting-or-name`. This is the default getter for `:double` settings."
+  ^Double [setting-or-name]
+  (when-let [s (get-string setting-or-name)]
+    (Double/parseDouble s)))
+
+(defn get-json
+  "Get the string value of `setting-or-name` and parse it as JSON."
+  [setting-or-name]
+  (json/parse-string (get-string setting-or-name) keyword))
+
+(def ^:private default-getter-for-type
+  {:string  get-string
+   :boolean get-boolean
+   :integer get-integer
+   :json    get-json
+   :double  get-double})
+
+(defn get
+  "Fetch the value of `setting-or-name`. What this means depends on the Setting's `:getter`; by default, this looks for
+   first for a corresponding env var, then checks the cache, then returns the default value of the Setting, if any."
+  [setting-or-name]
+  ((:getter (resolve-setting setting-or-name))))
+
+
+;;; +----------------------------------------------------------------------------------------------------------------+
+;;; |                                                      set!                                                      |
+;;; +----------------------------------------------------------------------------------------------------------------+
+
+(defn- update-setting!
+  "Update an existing Setting. Used internally by `set-string!` below; do not use directly."
+  [setting-name new-value]
+  (db/update-where! Setting {:key setting-name}
+    :value new-value))
+
+(defn- set-new-setting!
+  "Insert a new row for a Setting. Used internally by `set-string!` below; do not use directly."
+  [setting-name new-value]
+  (try (db/insert! Setting
+         :key   setting-name
+         :value new-value)
+       ;; if for some reason inserting the new value fails it almost certainly means the cache is out of date
+       ;; and there's actually a row in the DB that's not in the cache for some reason. Go ahead and update the
+       ;; existing value and log a warning
+       (catch Throwable e
+         (log/warn (tru "Error inserting a new Setting:") "\n"
+                   (.getMessage e) "\n"
+                   (tru "Assuming Setting already exists in DB and updating existing value."))
+         (update-setting! setting-name new-value))))
+
+(s/defn set-string!
+  "Set string value of `setting-or-name`. A `nil` or empty `new-value` can be passed to unset (i.e., delete)
+  `setting-or-name`. String-type settings use this function directly; all other types ultimately call this (e.g.
+  `set-boolean!` eventually calls `set-string!`). Returns the `new-value`."
+  [setting-or-name, new-value :- (s/maybe s/Str)]
+  (let [new-value    (when (seq new-value)
+                       new-value)
+        setting      (resolve-setting setting-or-name)
+        setting-name (setting-name setting)]
+    (restore-cache-if-needed!)
+    ;; write to DB
+    (cond
+      (not new-value)                 (db/simple-delete! Setting :key setting-name)
+      ;; if there's a value in the cache then the row already exists in the DB; update that
+      (contains? @cache setting-name) (update-setting! setting-name new-value)
+      ;; if there's nothing in the cache then the row doesn't exist, insert a new one
+      :else                           (set-new-setting! setting-name new-value))
+    ;; update cached value
+    (if new-value
+      (swap! cache assoc  setting-name new-value)
+      (swap! cache dissoc setting-name))
+    ;; Record the fact that a Setting has been updated so eventaully other instances (if applicable) find out about it
+    (update-settings-last-updated!)
+    ;; Now return the `new-value`.
+    new-value))
+
+(defn set-boolean!
+  "Set the value of boolean `setting-or-name`. `new-value` can be nil, a boolean, or a string representation of one,
+  such as `\"true\"` or `\"false\"` (these strings are case-insensitive)."
+  [setting-or-name new-value]
+  (set-string! setting-or-name (if (string? new-value)
+                                 (set-boolean! setting-or-name (string->boolean new-value))
+                                 (case new-value
+                                   true  "true"
+                                   false "false"
+                                   nil   nil))))
+
+(defn set-integer!
+  "Set the value of integer `setting-or-name`."
+  [setting-or-name new-value]
+  (set-string! setting-or-name (when new-value
+                                 (assert (or (integer? new-value)
+                                             (and (string? new-value)
+                                                  (re-matches #"^\d+$" new-value))))
+                                 (str new-value))))
+
+(defn set-double!
+  "Set the value of double `setting-or-name`."
+  [setting-or-name new-value]
+  (set-string! setting-or-name (when new-value
+                                 (assert (or (float? new-value)
+                                             (and (string? new-value)
+                                                  (re-matches #"[+-]?([0-9]*[.])?[0-9]+" new-value) )))
+                                 (str new-value))))
+
+(defn set-json!
+  "Serialize `new-value` for `setting-or-name` as a JSON string and save it."
+  [setting-or-name new-value]
+  (set-string! setting-or-name (when new-value
+                                 (json/generate-string new-value))))
+
+(def ^:private default-setter-for-type
+  {:string  set-string!
+   :boolean set-boolean!
+   :integer set-integer!
+   :json    set-json!
+   :double  set-double!})
+
+(defn set!
+  "Set the value of `setting-or-name`. What this means depends on the Setting's `:setter`; by default, this just updates
+   the Settings cache and writes its value to the DB.
+
+    (set :mandrill-api-key \"xyz123\")
+
+   Style note: prefer using the setting directly instead:
+
+     (mandrill-api-key \"xyz123\")"
+  [setting-or-name new-value]
+  ((:setter (resolve-setting setting-or-name)) new-value))
+
+
+;;; +----------------------------------------------------------------------------------------------------------------+
+;;; |                                               register-setting!                                                |
+;;; +----------------------------------------------------------------------------------------------------------------+
+
+(defn register-setting!
+  "Register a new Setting with a map of `SettingDefinition` attributes.
+   This is used internally be `defsetting`; you shouldn't need to use it yourself."
+  [{setting-name :name, setting-type :type, default :default, :as setting}]
+  (u/prog1 (let [setting-type (s/validate Type (or setting-type :string))]
+             (merge {:name        setting-name
+                     :description nil
+                     :type        setting-type
+                     :default     default
+                     :getter      (partial (default-getter-for-type setting-type) setting-name)
+                     :setter      (partial (default-setter-for-type setting-type) setting-name)
+                     :internal?   false}
+                    (dissoc setting :name :type :default)))
+    (s/validate SettingDefinition <>)
+    (swap! registered-settings assoc setting-name <>)))
+
+
+
+;;; +----------------------------------------------------------------------------------------------------------------+
+;;; |                                                defsetting macro                                                |
+;;; +----------------------------------------------------------------------------------------------------------------+
+
+(defn metadata-for-setting-fn
+  "Create metadata for the function automatically generated by `defsetting`."
+  [{:keys [default description], setting-type :type, :as setting}]
+  {:arglists '([] [new-value])
+   ;; indentation below is intentional to make it clearer what shape the generated documentation is going to take.
+   ;; Turn on auto-complete-mode in Emacs and see for yourself!
+   :doc (str/join "\n" [        description
+                                ""
+                        (format "`%s` is a %s Setting. You can get its value by calling:" (setting-name setting) (name setting-type))
+                                ""
+                        (format "    (%s)"                                                (setting-name setting))
+                                ""
+                                "and set its value by calling:"
+                                ""
+                        (format "    (%s <new-value>)"                                    (setting-name setting))
+                                ""
+                        (format "You can also set its value with the env var `%s`."       (env-var-name setting))
+                                ""
+                                "Clear its value by calling:"
+                                ""
+                        (format "    (%s nil)"                                            (setting-name setting))
+                                ""
+                        (format "Its default value is `%s`."                              (if (nil? default) "nil" default))])})
+
+
+
+(defn setting-fn
+  "Create the automatically defined getter/setter function for settings defined by `defsetting`."
+  [setting]
+  (fn
+    ([]
+     (get setting))
+    ([new-value]
+     ;; need to qualify this or otherwise the reader gets this confused with the set! used for things like
+     ;; (set! *warn-on-reflection* true)
+     ;; :refer-clojure :exclude doesn't seem to work in this case
+     (metabase.models.setting/set! setting new-value))))
+
+(defmacro defsetting
+  "Defines a new Setting that will be added to the DB at some point in the future.
+   Conveniently can be used as a getter/setter as well:
+
+     (defsetting mandrill-api-key \"API key for Mandrill.\")
+     (mandrill-api-key)           ; get the value
+     (mandrill-api-key new-value) ; update the value
+     (mandrill-api-key nil)       ; delete the value
+
+   A setting can be set from the SuperAdmin page or via the corresponding env var, eg. `MB_MANDRILL_API_KEY` for the
+   example above.
+
+   You may optionally pass any of the OPTIONS below:
+
+   *  `:default`   - The default value of the setting. (default: `nil`)
+   *  `:type`      - `:string` (default), `:boolean`, `:integer`, or `:json`. Non-`:string` settings have special
+                     default getters and setters that automatically coerce values to the correct types.
+   *  `:internal?` - This Setting is for internal use and shouldn't be exposed in the UI (i.e., not returned by the
+                      corresponding endpoints). Default: `false`
+   *  `:getter`    - A custom getter fn, which takes no arguments. Overrides the default implementation. (This can in
+                     turn call functions in this namespace like `get-string` or `get-boolean` to invoke the default
+                     getter behavior.)
+   *  `:setter`    - A custom setter fn, which takes a single argument. Overrides the default implementation. (This
+                     can in turn call functions in this namespace like `set-string!` or `set-boolean!` to invoke the
+                     default setter behavior. Keep in mind that the custom setter may be passed `nil`, which should
+                     clear the values of the Setting.)"
+  {:style/indent 1}
+  [setting-symb description & {:as options}]
+  {:pre [(symbol? setting-symb)]}
+  `(let [setting# (register-setting! (assoc ~options
+                                       :name ~(keyword setting-symb)
+                                       :description ~description))]
+     (-> (def ~setting-symb (setting-fn setting#))
+         (alter-meta! merge (metadata-for-setting-fn setting#)))))
+
+
+;;; +----------------------------------------------------------------------------------------------------------------+
+;;; |                                                 EXTRA UTIL FNS                                                 |
+;;; +----------------------------------------------------------------------------------------------------------------+
+
+(defn set-many!
+  "Set the value of several Settings at once.
+
+    (set-all {:mandrill-api-key \"xyz123\", :another-setting \"ABC\"})"
+  [settings]
+  {:pre [(map? settings)]}
+  (doseq [[k v] settings]
+    (metabase.models.setting/set! k v))
+  ;; TODO - This event is no longer neccessary or desirable. This is used in only a single place, to stop or restart
+  ;; the MetaBot when settings are updated ; this only works if the setting is updated via this specific function.
+  ;; Instead, we should define a custom setter for the relevant setting that additionally performs the desired
+  ;; operations when the value is updated. This pattern is easier to understand, works no matter how the setting is
+  ;; changed, and doesn't run when irrelevant changes (to other settings) are made.
+  (events/publish-event! :settings-update settings))
+
+
+(defn- user-facing-info [setting]
+  (let [k         (:name setting)
+        v         (get k)
+        env-value (env-var-value setting)]
+    {:key            k
+     :value          (when (and (not= v env-value)
+                                (not= v (:default setting)))
+                       v)
+     :is_env_setting (boolean env-value)
+     :env_name       (env-var-name setting)
+     :description    (:description setting)
+     :default        (or (when env-value
+                           (format "Using $%s" (env-var-name setting)))
+                         (:default setting))}))
+
+(defn all
+  "Return a sequence of Settings maps in a format suitable for consumption by the frontend.
+   (For security purposes, this doesn't return the value of a setting if it was set via env var)."
+  []
+  (for [setting (sort-by :name (vals @registered-settings))]
+    (user-facing-info setting)))

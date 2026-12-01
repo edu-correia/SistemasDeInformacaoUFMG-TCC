@@ -1,0 +1,1 @@
+The file is a source code class (TypeExtractor.java), not a test file.

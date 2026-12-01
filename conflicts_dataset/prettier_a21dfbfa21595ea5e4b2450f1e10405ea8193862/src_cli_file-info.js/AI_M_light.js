@@ -1,0 +1,26 @@
+import stringify from "fast-json-stable-stringify";
+import prettier from "../index.js";
+const { printToScreen } = require("./utils.js");
+
+async function logFileInfoOrDie(context) {
+  const {
+    fileInfo: file,
+    ignorePath,
+    withNodeModules,
+    plugins,
+    pluginSearchDirs,
+    config,
+  } = context.argv;
+
+  const fileInfo = await prettier.getFileInfo(file, {
+    ignorePath,
+    withNodeModules,
+    plugins,
+    pluginSearchDirs,
+    resolveConfig: config !== false,
+  });
+
+  printToScreen(prettier.format(stringify(fileInfo), { parser: "json" }));
+}
+
+export default logFileInfoOrDie;

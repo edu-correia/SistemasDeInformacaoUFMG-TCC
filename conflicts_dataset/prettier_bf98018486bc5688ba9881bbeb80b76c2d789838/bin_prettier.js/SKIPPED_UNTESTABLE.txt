@@ -1,0 +1,1 @@
+This file is an executable CLI entry point script that directly invokes the main process and executes based on process.argv, making it unsuitable for standard isolated unit testing.
